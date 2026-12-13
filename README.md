@@ -1,6 +1,6 @@
 # timer
 
-![A timer rings: the annotation line in the pane, and the notification](docs/ring.png)
+![A ring: the ⏱ line in the pane, and the notification](docs/ring.png)
 
 A timer that rings through the terminal, over the Program Status Protocol.
 
