@@ -1,0 +1,220 @@
+#!/bin/sh
+# timer — ring when a duration ends.
+#
+#   t 51 NAME        # start
+#   t                # list what is pending
+#   t clear          # cancel all
+#   t help           # this
+#
+# -f holds the prompt, -s none mutes. A number without a unit means minutes;
+# units are s, m and h. The ring is the Program Status Protocol plus a
+# desktop notification, so Rex, Ghostty and iTerm2 all show it:
+# https://www.superlogical.com/rex/docs/build/program-status
+
+set -u
+
+prog=timer
+sound=Glass
+foreground=0
+
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+    reset=$(printf '\033[0m'); bold=$(printf '\033[1m')
+    dim=$(printf '\033[2m'); cyan=$(printf '\033[36m'); green=$(printf '\033[32m')
+else
+    reset=; bold=; dim=; cyan=; green=
+fi
+
+usage() {
+    sed -n '4,7p' "$0" | sed 's/^# \{0,1\}//'
+    exit "${1:-0}"
+}
+
+die() {
+    printf '%s%s:%s %s\n' "$bold" "$prog" "$reset" "$1" >&2
+    exit 2
+}
+
+now() { date +%s; }
+
+clock_of() { date -r "$1" '+%H:%M' 2>/dev/null || date -d "@$1" '+%H:%M'; }
+
+state_dir="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/timer.$(id -u)"
+
+# The ring writes to the terminal, not to whatever stdout this call gave the
+# shell. Otherwise a pipeline such as `timer 5m | head -1` waits for the timer.
+if ( : > /dev/tty ) 2>/dev/null; then
+    terminal=/dev/tty
+else
+    terminal=/dev/null
+fi
+
+# Seconds for 51, 90s, 1h30, or a mix. Sets $seconds.
+parse_duration() {
+    rest=$1
+    seconds=0
+    [ -n "$rest" ] || return 1
+    while [ -n "$rest" ]; do
+        number=${rest%%[!0-9]*}
+        [ -n "$number" ] || return 1
+        rest=${rest#"$number"}
+        unit=${rest%%[!a-z]*}
+        rest=${rest#"$unit"}
+        case $unit in
+            '')                           multiplier=60 ;;
+            s|sec|secs|second|seconds)    multiplier=1 ;;
+            m|min|mins|minute|minutes)    multiplier=60 ;;
+            h|hr|hrs|hour|hours)          multiplier=3600 ;;
+            *) return 1 ;;
+        esac
+        seconds=$((seconds + number * multiplier))
+    done
+    [ "$seconds" -gt 0 ]
+}
+
+# 4530 becomes 1h15m, 330 becomes 5m30s, 42 becomes 42s.
+human() {
+    left=$1
+    hours=$((left / 3600)); minutes=$(((left % 3600) / 60)); secs=$((left % 60))
+    if [ "$hours" -gt 0 ] && [ "$minutes" -gt 0 ]; then
+        printf '%dh%02dm' "$hours" "$minutes"
+    elif [ "$hours" -gt 0 ]; then
+        printf '%dh' "$hours"
+    elif [ "$minutes" -gt 0 ] && [ "$secs" -gt 0 ]; then
+        printf '%dm%02ds' "$minutes" "$secs"
+    elif [ "$minutes" -gt 0 ]; then
+        printf '%dm' "$minutes"
+    else
+        printf '%ds' "$secs"
+    fi
+}
+
+# The protocol allows one line, no control characters, and no ';' separator.
+clean() { printf '%s' "$1" | tr -d '[:cntrl:]' | tr ';' ','; }
+
+b64() { printf '%s' "$1" | base64 | tr -d '\n'; }
+
+ring() {
+    title=$1
+    msg="done at $(clock_of "$(now)")"
+    printf '\033]7501;state=done:app=timer:title=%s:msg=%s\033\\' "$(b64 "$title")" "$(b64 "$msg")"
+    printf '\033]9;%s %s\007' "$title" "$msg"
+    printf '\033]777;notify;%s;%s\007' "$title" "$msg"
+    if [ -n "$sound" ] && [ "$sound" != none ] && command -v afplay >/dev/null 2>&1; then
+        afplay "/System/Library/Sounds/$sound.aiff" 2>/dev/null
+    fi
+}
+
+# Read one field of a timer file.
+field() {
+    while IFS='=' read -r key value; do
+        [ "$key" = "$1" ] && { printf '%s' "$value"; return 0; }
+    done < "$2"
+}
+
+pending() {
+    found=0
+    for file in "$state_dir"/*.timer; do
+        [ -f "$file" ] || continue
+        pid=${file##*/}; pid=${pid%.timer}
+        if kill -0 "$pid" 2>/dev/null; then found=1; else rm -f "$file"; fi
+    done
+    [ "$found" = 1 ]
+}
+
+list_timers() {
+    [ -d "$state_dir" ] && pending || { printf '%sno timers pending%s\n' "$dim" "$reset"; return 0; }
+    stamp=$(now)
+    printf '%s%-7s %-6s %s%s\n' "$dim" LEFT RINGS LABEL "$reset"
+    for file in "$state_dir"/*.timer; do
+        [ -f "$file" ] || continue
+        id=${file##*/}; id=${id%.timer}
+        kill -0 "$id" 2>/dev/null || continue
+        rings=$(field rings "$file")
+        left=$((rings - stamp))
+        [ "$left" -gt 0 ] || left=0
+        printf '%-7s %s%-6s%s %s\n' "$(human "$left")" \
+            "$bold" "$(clock_of "$rings")" "$reset" "$(field label "$file")"
+    done
+}
+
+cancel_timers() {
+    [ -d "$state_dir" ] && pending || { printf '%sno timers pending%s\n' "$dim" "$reset"; return 0; }
+    for file in "$state_dir"/*.timer; do
+        [ -f "$file" ] || continue
+        id=${file##*/}; id=${id%.timer}
+        kill -0 "$id" 2>/dev/null || continue
+        label=$(field label "$file")
+        rings=$(field rings "$file")
+        kill "$id" 2>/dev/null
+        rm -f "$file"
+        printf '%s✔%s cancelled %s, was ringing at %s\n' \
+            "$green" "$reset" "$label" "$(clock_of "$rings")"
+    done
+}
+
+# --ring EPOCH LABEL: the waiter behind a detached timer.
+if [ "${1:-}" = --ring ]; then
+    shift
+    rings=$1
+    label=$2
+    wait_for=$((rings - $(now)))
+    [ "$wait_for" -gt 0 ] && sleep "$wait_for"
+    ring "$label"
+    rm -f "$state_dir/$$.timer"
+    exit 0
+fi
+
+while getopts 'fs:h' opt; do
+    case $opt in
+        f) foreground=1 ;;
+        s) sound=$OPTARG ;;
+        h) usage 0 ;;
+        *) usage 2 ;;
+    esac
+done
+shift $((OPTIND - 1))
+
+line=$*
+if [ -z "$line" ]; then
+    list_timers
+    exit 0
+fi
+if [ "$line" = clear ]; then
+    cancel_timers
+    exit 0
+fi
+if [ "$line" = help ]; then
+    usage 0
+fi
+
+# An alias passes the whole line as one argument, as in `t 51 standup`.
+if [ $# -eq 1 ]; then
+    set -f
+    set -- $1
+    set +f
+fi
+
+duration_spec=$1
+shift
+parse_duration "$duration_spec" || die "cannot read '$duration_spec'; try 51, 90s or 1h30"
+duration=$(human "$seconds")
+label=$(clean "$*")
+[ -n "$label" ] || label="$duration timer"
+rings=$(( $(now) + seconds ))
+
+if [ "$foreground" = 1 ]; then
+    printf '%s⏱%s  %s%s%s  %s  %s%s%s\n' "$cyan" "$reset" \
+        "$bold" "$(clock_of "$rings")" "$reset" "$label" "$dim" "$duration" "$reset"
+    wait_for=$((rings - $(now)))
+    [ "$wait_for" -gt 0 ] && sleep "$wait_for"
+    ring "$label"
+    exit 0
+fi
+
+mkdir -p "$state_dir"
+( exec "$0" --ring "$rings" "$label" ) > "$terminal" 2>/dev/null &
+id=$!
+printf 'label=%s\nrings=%s\n' "$label" "$rings" > "$state_dir/$id.timer"
+
+printf '%s⏱%s  %s%s%s  %s  %s%s%s\n' "$cyan" "$reset" \
+    "$bold" "$(clock_of "$rings")" "$reset" "$label" "$dim" "$duration" "$reset"
